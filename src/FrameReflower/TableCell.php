@@ -100,6 +100,17 @@ class TableCell extends Block
             $child->set_containing_block($content_x, $content_y, $cb_w, $h);
             $this->process_clear($child);
             $child->reflow($frame);
+
+            if ($page->is_fragmenting($frame)) {
+                $page->check_page_break($child);
+
+                // Stop if a page break has occurred before the child, in which
+                // case it has been reset and moved to the next page
+                if ($page->is_full() && $child->get_position("x") === null) {
+                    break;
+                }
+            }
+
             $this->process_float($child, $content_x, $cb_w);
 
             if ($page->is_full()) {
