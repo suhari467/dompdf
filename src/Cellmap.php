@@ -665,24 +665,115 @@ class Cellmap
     }
 
     /**
+     * Set the used border and margin values of a table cell, based on the
+     * border model of the table. This needs to be repeated when the cell is
+     * reset without resetting the whole table.
+     *
+     * @param AbstractFrameDecorator $frame
+     */
+    public function apply_cell_spacing(AbstractFrameDecorator $frame): void
+    {
+        $style = $frame->get_style();
+        $table_style = $this->_table->get_style();
+
+        if ($table_style->border_collapse === "collapse") {
+            // Set the resolved border at half width
+            [$top, $right, $bottom, $left] = $this->get_resolved_border($frame);
+
+            $style->set_used("border_top_width", $top["width"] / 2);
+            $style->set_used("border_top_style", $top["style"]);
+            $style->set_used("border_top_color", $top["color"]);
+            $style->set_used("border_right_width", $right["width"] / 2);
+            $style->set_used("border_right_style", $right["style"]);
+            $style->set_used("border_right_color", $right["color"]);
+            $style->set_used("border_bottom_width", $bottom["width"] / 2);
+            $style->set_used("border_bottom_style", $bottom["style"]);
+            $style->set_used("border_bottom_color", $bottom["color"]);
+            $style->set_used("border_left_width", $left["width"] / 2);
+            $style->set_used("border_left_style", $left["style"]);
+            $style->set_used("border_left_color", $left["color"]);
+            $style->set_used("margin", 0);
+        } else {
+            // Border spacing is effectively a margin between cells. The
+            // additional 1/2 width gets added to the table proper
+            [$h, $v] = $table_style->border_spacing;
+
+            $style->set_used("margin_top", $v / 2);
+            $style->set_used("margin_bottom", $v / 2);
+            $style->set_used("margin_left", $h / 2);
+            $style->set_used("margin_right", $h / 2);
+        }
+    }
+
+    /**
+     * Get all cells which occupy the given row, in column order. This includes
+     * cells which start in a preceding row and span into the given one.
+     *
+     * @param Frame $row
+     *
+     * @return TableCellFrameDecorator[]
+     */
+    public function get_cells_in_row(Frame $row): array
+    {
+        $key = $row->get_id();
+
+        if (!isset($this->_frames[$key])) {
+            return [];
+        }
+
+        $columns = $this->_cells[$this->_frames[$key]["rows"][0]] ?? [];
+        ksort($columns);
+
+        $cells = [];
+        foreach ($columns as $cell) {
+            $cells[$cell->get_id()] = $cell;
+        }
+
+        return array_values($cells);
+    }
+
+    /**
+     * Close a cell spanning multiple rows after the given row, in case the
+     * following rows are moved to the next page. Only relevant for the
+     * collapsed border model.
+     *
+     * @param Frame $cell
+     * @param int   $row  The index of the last row to remain on the page.
+     */
+    public function close_spanning_cell(Frame $cell, int $row): void
+    {
+        $cells = $this->_frames[$cell->get_id()];
+        $last_row = max($cells["rows"]);
+
+        if ($last_row <= $row) {
+            return;
+        }
+
+        foreach ($cells["columns"] as $col) {
+            if (isset($this->_borders[$last_row + 1][$col]["horizontal"])) {
+                $this->_borders[$row + 1][$col]["horizontal"] = $this->_borders[$last_row + 1][$col]["horizontal"];
+            }
+        }
+    }
+
+    /**
+     * Replace the height of a row.
+     *
+     * @param int   $i
+     * @param float $height
+     */
+    public function reset_row_height(int $i, float $height): void
+    {
+        $row =& $this->get_row($i);
+        $row["height"] = null;
+        $this->set_row_height($i, $height);
+    }
+
+    /**
      * Apply resolved borders to table cells and calculate column widths.
      */
     protected function calculate_column_widths(): void
     {
-        $table = $this->_table;
-        $table_style = $table->get_style();
-        $collapse = $table_style->border_collapse === "collapse";
-
-        if ($collapse) {
-            $v_spacing = 0;
-            $h_spacing = 0;
-        } else {
-            // The additional 1/2 width gets added to the table proper
-            [$h, $v] = $table_style->border_spacing;
-            $v_spacing = $v / 2;
-            $h_spacing = $h / 2;
-        }
-
         foreach ($this->_frames as $frame_info) {
             /** @var TableCellFrameDecorator */
             $frame = $frame_info["frame"];
@@ -693,30 +784,7 @@ class Cellmap
                 continue;
             }
 
-            if ($collapse) {
-                // Set the resolved border at half width
-                [$top, $right, $bottom, $left] = $this->get_resolved_border($frame);
-
-                $style->set_used("border_top_width", $top["width"] / 2);
-                $style->set_used("border_top_style", $top["style"]);
-                $style->set_used("border_top_color", $top["color"]);
-                $style->set_used("border_right_width", $right["width"] / 2);
-                $style->set_used("border_right_style", $right["style"]);
-                $style->set_used("border_right_color", $right["color"]);
-                $style->set_used("border_bottom_width", $bottom["width"] / 2);
-                $style->set_used("border_bottom_style", $bottom["style"]);
-                $style->set_used("border_bottom_color", $bottom["color"]);
-                $style->set_used("border_left_width", $left["width"] / 2);
-                $style->set_used("border_left_style", $left["style"]);
-                $style->set_used("border_left_color", $left["color"]);
-                $style->set_used("margin", 0);
-            } else {
-                // Border spacing is effectively a margin between cells
-                $style->set_used("margin_top", $v_spacing);
-                $style->set_used("margin_bottom", $v_spacing);
-                $style->set_used("margin_left", $h_spacing);
-                $style->set_used("margin_right", $h_spacing);
-            }
+            $this->apply_cell_spacing($frame);
 
             if ($this->_columns_locked) {
                 continue;

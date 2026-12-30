@@ -56,6 +56,22 @@ class Page extends AbstractFrameDecorator
      */
     protected $_floating_frames = [];
 
+    /**
+     * The table cell whose content is currently being fragmented. While set,
+     * page breaks are confined to the content of that cell.
+     *
+     * @var TableCell|null
+     */
+    protected $fragmented_cell = null;
+
+    /**
+     * Whether to only check for a valid page break in the fragmented cell,
+     * without actually performing the split.
+     *
+     * @var bool
+     */
+    protected $fragment_probe = false;
+
     //........................................................................
 
     /**
@@ -149,6 +165,182 @@ class Page extends AbstractFrameDecorator
     function in_nested_table()
     {
         return $this->_in_table > 1;
+    }
+
+    /**
+     * Whether the content of the given cell is currently being fragmented.
+     *
+     * @param Frame $cell
+     *
+     * @return bool
+     */
+    public function is_fragmenting(Frame $cell): bool
+    {
+        return $this->fragmented_cell === $cell;
+    }
+
+    /**
+     * Whether page breaks are currently only checked for, not performed.
+     *
+     * @return bool
+     */
+    public function is_probing(): bool
+    {
+        return $this->fragment_probe;
+    }
+
+    /**
+     * Whether page breaks can be handled within the current table, i.e. it is
+     * either a top-level table, or nested in a cell that is being fragmented.
+     *
+     * @return bool
+     */
+    public function can_fragment_rows(): bool
+    {
+        return $this->_in_table === 1;
+    }
+
+    /**
+     * Mark the page as full, so that it does not accept any more frames.
+     */
+    public function set_full(): void
+    {
+        $this->_page_full = true;
+    }
+
+    /**
+     * Repeat the layout of a table cell, moving all content that does not fit
+     * on the page to a continuation of the cell.
+     *
+     * @param TableCell $cell
+     * @param bool      $probe Only check whether the content can be split
+     *                         without violating any page-break rules. The cell
+     *                         needs to be reset and laid out again afterwards.
+     *
+     * @return bool Whether the content fits or can be split.
+     */
+    public function fragment_cell(TableCell $cell, bool $probe = false): bool
+    {
+        $state = [
+            $this->fragmented_cell,
+            $this->fragment_probe,
+            $this->_in_table,
+            $this->_page_full
+        ];
+
+        // Discard the floats of the previous layout
+        foreach ($this->_floating_frames as $key => $float) {
+            $p = $float;
+            while ($p && $p !== $cell) {
+                $p = $p->get_parent();
+            }
+            if ($p) {
+                $this->remove_floating_frame($key);
+            }
+        }
+
+        $cell->reset_layout();
+
+        $this->fragmented_cell = $cell;
+        $this->fragment_probe = $probe;
+        $this->_in_table = 0;
+        $this->_page_full = false;
+
+        try {
+            $cell->reflow();
+            return true;
+        } catch (FragmentProbeResult $result) {
+            return $result->breakable;
+        } finally {
+            [
+                $this->fragmented_cell,
+                $this->fragment_probe,
+                $this->_in_table,
+                $this->_page_full
+            ] = $state;
+        }
+    }
+
+    /**
+     * Whether the frame or any of its ancestors has `page-break-inside: avoid`
+     * set. Only considers ancestors within the cell currently being
+     * fragmented, if any.
+     *
+     * @param Frame|null $frame
+     *
+     * @return bool
+     */
+    public function is_break_inside_avoided(?Frame $frame): bool
+    {
+        while ($frame && $frame !== $this->fragmented_cell) {
+            if ($frame->get_style()->page_break_inside === "avoid") {
+                return true;
+            }
+            $frame = $frame->get_parent();
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether there is any in-flow content before the frame on the page, or
+     * within the cell currently being fragmented.
+     *
+     * @param Frame $frame
+     *
+     * @return bool
+     */
+    public function has_content_before(Frame $frame): bool
+    {
+        while ($frame && $frame !== $this && $frame !== $this->fragmented_cell) {
+            $prev = $frame;
+            while ($prev = $prev->get_prev_sibling()) {
+                if (!$prev->get_style()->is_absolute()
+                    && !($prev->is_text_node() && trim($prev->get_node()->nodeValue) === "")
+                ) {
+                    return true;
+                }
+            }
+            $frame = $frame->get_parent();
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether the given bottom edge of a frame, plus the bottom margins,
+     * borders, and paddings of its ancestors, exceeds the page area.
+     *
+     * @param Frame $frame
+     * @param float $max_y The bottom edge of the frame.
+     *
+     * @return bool
+     */
+    public function exceeds_page(Frame $frame, float $max_y): bool
+    {
+        return Helpers::lengthGreater($max_y, $this->get_bottom_limit($frame));
+    }
+
+    /**
+     * Get the lowest possible bottom edge of the frame, so that the bottom
+     * margins, borders, and paddings of all its ancestors fit on the page.
+     *
+     * @param Frame $frame
+     *
+     * @return float
+     */
+    public function get_bottom_limit(Frame $frame): float
+    {
+        $limit = $this->bottom_page_edge;
+        $p = $frame->get_parent();
+
+        while ($p && $p !== $this) {
+            $cbw = $p->get_containing_block("w");
+            $limit -= (float) $p->get_style()->computed_bottom_spacing($cbw);
+            $p = $p->get_parent();
+        }
+
+        return $limit;
     }
 
     /**
@@ -385,7 +577,7 @@ class Page extends AbstractFrameDecorator
             // Rules B & D
             $parent = $frame->get_parent();
             $p = $parent;
-            while ($p) {
+            while ($p && $p !== $this->fragmented_cell) {
                 if ($p->get_style()->page_break_inside === "avoid") {
                     Helpers::dompdf_debug("page-break", "parent->inside: avoid");
 
@@ -450,7 +642,7 @@ class Page extends AbstractFrameDecorator
 
                 // Rule D
                 $p = $block_parent;
-                while ($p) {
+                while ($p && $p !== $this->fragmented_cell) {
                     if ($p->get_style()->page_break_inside === "avoid") {
                         Helpers::dompdf_debug("page-break", "parent->inside: avoid");
 
@@ -532,7 +724,7 @@ class Page extends AbstractFrameDecorator
                     }
             
                     $p = $table;
-                    while ($p) {
+                    while ($p && $p !== $this->fragmented_cell) {
                         if ($p->get_style()->page_break_inside === "avoid") {
                             Helpers::dompdf_debug("page-break", "parent->inside: avoid");
 
@@ -578,13 +770,16 @@ class Page extends AbstractFrameDecorator
             return false;
         }
 
+        // Never check for breaks within table rows, unless the content of the
+        // containing cell is being fragmented. Page breaks can affect all cells
+        // of a row, so they are handled once the row has been laid out. See
+        // `TableRow::fragment`
         $p = $frame;
-        do {
-            $display = $p->get_style()->display;
-            if ($display == "table-row") {
-                if ($p->_already_pushed) { return false; }
+        while (($p = $p->get_parent()) && $p !== $this->fragmented_cell) {
+            if ($p->get_style()->display === "table-row") {
+                return false;
             }
-        } while ($p = $p->get_parent());
+        }
 
         // If the frame is absolute or fixed it shouldn't break
         $p = $frame;
@@ -599,17 +794,10 @@ class Page extends AbstractFrameDecorator
         // Determine the frame's maximum y value
         $max_y = (float)$frame->get_position("y") + $margin_height;
 
-        // If a split is to occur here, then the bottom margins & paddings of all
-        // parents of $frame must fit on the page as well:
-        $p = $frame->get_parent();
-        while ($p && $p !== $this) {
-            $cbw = $p->get_containing_block("w");
-            $max_y += (float) $p->get_style()->computed_bottom_spacing($cbw);
-            $p = $p->get_parent();
-        }
-
-        // Check if $frame flows off the page
-        if (Helpers::lengthLessOrEqual($max_y, $this->bottom_page_edge)) {
+        // Check if $frame flows off the page. If a split is to occur here, then
+        // the bottom margins & paddings of all parents of $frame must fit on
+        // the page as well
+        if (!$this->exceeds_page($frame, $max_y)) {
             // no: do nothing
             return false;
         }
@@ -633,10 +821,18 @@ class Page extends AbstractFrameDecorator
                 break;
             }
 
+            if ($iter === $this->fragmented_cell) {
+                Helpers::dompdf_debug("page-break", "reached fragmented cell.");
+                break;
+            }
+
             if ($iter->_already_pushed) {
                 $pushed_flg = true;
             } elseif ($this->_page_break_allowed($iter)) {
                 Helpers::dompdf_debug("page-break", "break allowed, splitting.");
+                if ($this->fragment_probe) {
+                    throw new FragmentProbeResult(true);
+                }
                 $iter->split(null, true);
                 $this->_page_full = true;
                 $this->_in_table = $in_table;
@@ -646,7 +842,12 @@ class Page extends AbstractFrameDecorator
                 return true;
             }
 
-            if (!$flg && $next = $iter->get_last_child()) {
+            // Never descend into table rows, as breaks within cells are handled
+            // by fragmenting the row
+            if (!$flg
+                && $iter->get_style()->display !== "table-row"
+                && $next = $iter->get_last_child()
+            ) {
                 Helpers::dompdf_debug("page-break", "following last child.");
 
                 if ($next->is_table()) {
@@ -702,6 +903,16 @@ class Page extends AbstractFrameDecorator
 
         // No valid page break found.  Just break at $frame.
         Helpers::dompdf_debug("page-break", "no valid break found, just splitting.");
+
+        if ($this->fragment_probe) {
+            throw new FragmentProbeResult(false);
+        }
+
+        // When fragmenting a table cell, always keep its first piece of content
+        // and let it overflow if necessary, as moving it won't gain any space
+        if ($this->fragmented_cell && !$this->has_content_before($frame)) {
+            return false;
+        }
 
         // If we are in a table, backtrack to the nearest top-level table row
         if ($this->_in_table) {

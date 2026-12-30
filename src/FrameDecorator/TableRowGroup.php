@@ -41,6 +41,10 @@ class TableRowGroup extends AbstractFrameDecorator
             return;
         }
 
+        if ($child instanceof TableRow) {
+            $child->continue_spanning_cells();
+        }
+
         // Remove child & all subsequent rows from the cellmap
         /** @var Table $parent */
         $parent = $this->get_parent();

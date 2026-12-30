@@ -9,6 +9,7 @@ namespace Dompdf\FrameReflower;
 use Dompdf\Exception;
 use Dompdf\FrameDecorator\Block as BlockFrameDecorator;
 use Dompdf\FrameDecorator\Table as TableFrameDecorator;
+use Dompdf\FrameDecorator\TableRow as TableRowFrameDecorator;
 use Dompdf\FrameDecorator\TableRowGroup as TableRowGroupFrameDecorator;
 
 /**
@@ -49,7 +50,15 @@ class TableRowGroup extends AbstractFrameReflower
             $child->set_containing_block($cb["x"], $cb["y"], $cb["w"], $cb["h"]);
             $child->reflow();
 
-            // Check if a split has occurred
+            // Continue the row on the next page if it does not fit. If that is
+            // not possible, check if a split before the row is required
+            if ($page->can_fragment_rows()
+                && $child instanceof TableRowFrameDecorator
+                && $child->fragment()
+            ) {
+                break;
+            }
+
             $page->check_page_break($child);
 
             if ($page->is_full()) {
